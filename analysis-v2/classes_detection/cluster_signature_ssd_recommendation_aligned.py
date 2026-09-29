@@ -59,7 +59,10 @@ from sklearn.pipeline import make_pipeline
 # Choose one:
 #   "all_timeseries"
 #   "steady_jagt_only"
-ANALYSIS_MODE = "steady_jagt_only"
+ANALYSIS_MODE = os.environ.get(
+    "ANALYSIS_MODE",
+    "steady_jagt_only",
+)
 
 OUTDIR_ALIGNED = "tsfresh_targeted_clustering_results_aligned"
 

@@ -86,12 +86,15 @@ class ClusteringResult:
 # USER CONFIG
 # ============================================================
 
-BASE_OUTDIR = Path("tsfresh_targeted_clustering_results")
+BASE_OUTDIR = Path("tsfresh_targeted_clustering_results_aligned")
 HYBRID_SUBDIR = "HYBRID_CLUSTER_SIGNATURE_SSD_RECOMMENDATION"
 TABLES_SUBDIR = "tables"
 
 # If None, the script auto-detects the prefix from *_hybrid_model_summary.csv.
-PREFIX = None
+PREFIX = (
+    "steady_jagt_only_"
+    "pca50_umap10_nn30_md0.0_mcs20"
+)
 
 PAPER_FIG_DIRNAME = "PAPER_FIGURES"
 
@@ -662,33 +665,99 @@ def fig_correct_false_by_method(unique: pd.DataFrame, outdir: Path):
 
 
 def fig_confusion_matrix(unique: pd.DataFrame, outdir: Path):
+    from matplotlib.patches import FancyBboxPatch
+
     cm = compute_confusion(unique)
     cm.to_csv(outdir / "fig04_confusion_matrix.csv")
 
-    fig, ax = plt.subplots(figsize=(5.6, 4.8))
-    im = ax.imshow(cm.values)
+    values = cm.values
+    row_pct = values / values.sum(axis=1, keepdims=True) * 100.0
 
-    ax.set_xticks(np.arange(2))
-    ax.set_yticks(np.arange(2))
-    ax.set_xticklabels(cm.columns, rotation=20, ha="right")
-    ax.set_yticklabels(cm.index)
+    fig, ax = plt.subplots(figsize=(6.2, 4.8))
+
+    # Light publication-style cells:
+    # diagonal = correct recommendations
+    # off-diagonal = incorrect recommendations
+    correct_color = "#dcefe3"
+    error_color = "#f5dddd"
+    border_color = "#9a9a9a"
 
     for i in range(2):
-        row_sum = cm.values[i].sum()
         for j in range(2):
-            value = int(cm.values[i, j])
-            pct = 100.0 * value / row_sum if row_sum else 0.0
+            facecolor = correct_color if i == j else error_color
+
+            cell = FancyBboxPatch(
+                (j + 0.04, i + 0.04),
+                0.92,
+                0.92,
+                boxstyle="round,pad=0.015,rounding_size=0.06",
+                facecolor=facecolor,
+                edgecolor=border_color,
+                linewidth=1.1,
+                zorder=1,
+            )
+            ax.add_patch(cell)
+
+            value = int(values[i, j])
+            pct = row_pct[i, j]
+
+            # Main count
             ax.text(
-                j,
-                i,
-                f"{value}\n({pct:.1f}%)",
+                j + 0.5,
+                i + 0.43,
+                f"{value}",
                 ha="center",
                 va="center",
-                fontsize=11,
+                fontsize=18,
+                fontweight="bold",
+                color="black",
+                zorder=3,
             )
 
-    ax.set_title("Hybrid recommender confusion matrix")
-    fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+            # Percentage of the corresponding actual class
+            ax.text(
+                j + 0.5,
+                i + 0.67,
+                f"{pct:.1f}%",
+                ha="center",
+                va="center",
+                fontsize=10,
+                color="#444444",
+                zorder=3,
+            )
+
+    # Matrix layout
+    ax.set_xlim(0, 2)
+    ax.set_ylim(2, 0)
+    ax.set_aspect("equal")
+
+    # Column labels
+    ax.set_xticks([0.5, 1.5])
+    ax.set_xticklabels(
+        ["Predicted KB-KSSD", "Predicted CP-SSD"],
+        fontsize=10,
+    )
+
+    # Put predicted labels above the matrix
+    ax.xaxis.tick_top()
+    ax.xaxis.set_label_position("top")
+
+    # Row labels
+    ax.set_yticks([0.5, 1.5])
+    ax.set_yticklabels(
+        ["Actual KB-KSSD", "Actual CP-SSD"],
+        fontsize=10,
+    )
+
+    # No title: manuscript caption provides it.
+    ax.tick_params(axis="both", which="both", length=0)
+
+    # Remove normal plot frame
+    for spine in ax.spines.values():
+        spine.set_visible(False)
+
+    fig.tight_layout()
+
     savefig(fig, outdir / "fig04_confusion_matrix")
 
 
@@ -933,28 +1002,225 @@ def fig_metrics_summary(unique: pd.DataFrame, summary: pd.DataFrame, outdir: Pat
     savefig(fig, outdir / "fig06_metric_summary")
 
 
-def fig_feature_importance(importance: pd.DataFrame, outdir: Path, top_n: int = 20):
+def fig_feature_importance(
+    importance: pd.DataFrame,
+    outdir: Path,
+    top_n: int = 20,
+):
+    from matplotlib.lines import Line2D
+
     if importance.empty:
         print("Skipping feature importance figure: missing input.")
         return
 
-    df = importance.head(top_n).copy()
-    df["short_feature"] = df["feature"].apply(short_feature_name)
-    df["display_feature"] = np.where(
-        df["is_signature_feature"].astype(bool),
-        df["short_feature"] + " [signature]",
-        df["short_feature"],
+    # Rank all hybrid-model features first so that the displayed
+    # cluster-signature features can report their true overall positions.
+    ranked = (
+        importance
+        .sort_values("mean_importance", ascending=False)
+        .reset_index(drop=True)
+        .copy()
     )
-    df = df.sort_values("mean_importance", ascending=True)
-    df.to_csv(outdir / "fig07_top_feature_importance.csv", index=False)
+    ranked["overall_rank"] = np.arange(1, len(ranked) + 1)
 
-    fig, ax = plt.subplots(figsize=(9.0, 6.2))
-    bars = ax.barh(df["display_feature"], df["mean_importance"])
-    label_barh(ax, bars, fmt="{:.3f}", fontsize=7)
+    # Deliberately show both feature families:
+    # top 15 direct TSFresh + top 5 cluster-signature features.
+    n_signature = 5
+    n_tsfresh = top_n - n_signature
+
+    signature_mask = ranked["is_signature_feature"].astype(bool)
+
+    tsfresh_df = (
+        ranked.loc[~signature_mask]
+        .head(n_tsfresh)
+        .copy()
+    )
+
+    signature_df = (
+        ranked.loc[signature_mask]
+        .head(n_signature)
+        .copy()
+    )
+
+    df = pd.concat(
+        [tsfresh_df, signature_df],
+        ignore_index=True,
+    )
+
+    df["short_feature"] = df["feature"].apply(short_feature_name)
+
+    # Add true overall rank only to the cluster-signature features.
+    df["display_feature"] = df.apply(
+        lambda row: (
+            f"{row['short_feature']} "
+            f"[signature; overall #{int(row['overall_rank'])}]"
+            if bool(row["is_signature_feature"])
+            else row["short_feature"]
+        ),
+        axis=1,
+    )
+
+    # Order displayed features by their actual overall importance.
+    df = (
+        df.sort_values("mean_importance", ascending=False)
+        .reset_index(drop=True)
+    )
+
+    df.to_csv(
+        outdir / "fig07_top_feature_importance.csv",
+        index=False,
+    )
+
+    y = np.arange(len(df))
+
+    # Muted publication-style palette.
+    tsfresh_color = "#4C78A8"
+    signature_color = "#8E5EA2"
+    stem_color = "#B8B8B8"
+    value_color = "#303030"
+
+    is_signature = (
+        df["is_signature_feature"]
+        .astype(bool)
+        .to_numpy()
+    )
+
+    fig_h = max(
+        5.2,
+        0.36 * len(df) + 1.3,
+    )
+
+    fig, ax = plt.subplots(
+        figsize=(9.8, fig_h)
+    )
+
+    # Light stems from zero to each importance value.
+    for yi, val in zip(
+        y,
+        df["mean_importance"],
+    ):
+        ax.hlines(
+            yi,
+            xmin=0.0,
+            xmax=val,
+            color=stem_color,
+            linewidth=2.0,
+            zorder=1,
+        )
+
+    # Cluster-signature features:
+    # larger hollow violet circles.
+    ax.scatter(
+        df.loc[
+            is_signature,
+            "mean_importance",
+        ],
+        y[is_signature],
+        s=110,
+        facecolors="none",
+        edgecolors=signature_color,
+        linewidths=1.8,
+        zorder=3,
+    )
+
+    # Direct TSFresh features:
+    # smaller filled blue circles.
+    ax.scatter(
+        df.loc[
+            ~is_signature,
+            "mean_importance",
+        ],
+        y[~is_signature],
+        s=50,
+        facecolors=tsfresh_color,
+        edgecolors="white",
+        linewidths=0.9,
+        zorder=4,
+    )
+
+    # Numeric labels at the right.
+    xmax = float(df["mean_importance"].max())
+    xpad = max(
+        0.003,
+        0.045 * xmax,
+    )
+
+    for yi, val in zip(
+        y,
+        df["mean_importance"],
+    ):
+        ax.text(
+            val + xpad,
+            yi,
+            f"{val:.3f}",
+            va="center",
+            ha="left",
+            fontsize=8.5,
+            color=value_color,
+        )
+
+    ax.set_yticks(y)
+    ax.set_yticklabels(
+        df["display_feature"],
+        fontsize=8.7,
+    )
+    ax.invert_yaxis()
+
     ax.set_xlabel("Mean feature importance")
-    ax.set_title(f"Top {top_n} features of the hybrid recommender")
+    ax.set_ylabel("")
+
+    # Leave room for numeric value labels on the right.
+    ax.set_xlim(
+        0,
+        xmax + 4.8 * xpad,
+    )
+
+    # Compact legend.
+    legend_handles = [
+        Line2D(
+            [0],
+            [0],
+            marker="o",
+            color="none",
+            markerfacecolor=tsfresh_color,
+            markeredgecolor="white",
+            markeredgewidth=0.9,
+            markersize=7,
+            label="TSFresh feature",
+        ),
+        Line2D(
+            [0],
+            [0],
+            marker="o",
+            color="none",
+            markerfacecolor="none",
+            markeredgecolor=signature_color,
+            markeredgewidth=1.8,
+            markersize=10,
+            label="Cluster-signature feature "
+                  "(overall rank shown)",
+        ),
+    ]
+
+    ax.legend(
+        handles=legend_handles,
+        frameon=False,
+        loc="lower left",
+        bbox_to_anchor=(0.57, 0.02),
+        borderaxespad=0.0,
+        fontsize=8.3,
+    )
+
+    # No main title: manuscript caption is enough.
     prettify_axes(ax)
-    savefig(fig, outdir / "fig07_top_feature_importance")
+    ax.grid(False, axis="y")
+
+    fig.tight_layout()
+
+    savefig(
+        fig,
+        outdir / "fig07_top_feature_importance",
+    )
 
 
 def fig_signature_importance_share(importance: pd.DataFrame, outdir: Path):
@@ -987,38 +1253,189 @@ def fig_signature_importance_share(importance: pd.DataFrame, outdir: Path):
     savefig(fig, outdir / "fig08_signature_importance_share")
 
 
-def fig_cluster_specialization(cluster_eval: pd.DataFrame, outdir: Path, top_n: int = 16):
+def fig_cluster_specialization(
+    cluster_eval: pd.DataFrame,
+    outdir: Path,
+    top_n=None,
+):
     if cluster_eval.empty:
         print("Skipping cluster specialization: missing cluster_eval.")
         return
 
-    required = {"cluster", "n_jagt", "cp_best_wins_vs_kb", "kb_wins_vs_cp_best"}
+    required = {
+        "cluster",
+        "n_jagt",
+        "cp_best_wins_vs_kb",
+        "kb_wins_vs_cp_best",
+        "ties_vs_cp_best",
+    }
     if not required.issubset(set(cluster_eval.columns)):
-        print("Skipping cluster specialization: cluster_eval lacks required columns.")
+        print(
+            "Skipping cluster specialization: cluster_eval lacks required columns."
+        )
         return
 
     df = cluster_eval.copy()
+
+    # Exclude HDBSCAN noise/outlier cluster.
     df = df[df["cluster"] != -1].copy()
+
+    # Retain only clusters containing labelled JAGT series.
     df = df[df["n_jagt"] > 0].copy()
-    df = df.sort_values("n_jagt", ascending=False).head(top_n)
 
-    df["cluster_label"] = "C" + df["cluster"].astype(int).astype(str)
-    df = df.sort_values("n_jagt", ascending=True)
-    df.to_csv(outdir / "fig09_cluster_specialization.csv", index=False)
+    # Optional truncation.
+    df = df.sort_values("n_jagt", ascending=False)
+    if top_n is not None:
+        df = df.head(top_n)
 
-    y = np.arange(len(df))
-    cp = df["cp_best_wins_vs_kb"].astype(float).values
+    # Left-to-right order in the final figure.
+    df = df.sort_values(["n_jagt", "cluster"], ascending=[False, True]).copy()
+    df["cluster_label"] = "Cluster " + df["cluster"].astype(int).astype(str)
+
+    # Save the exact data used in the figure.
+    figure_data = df[
+        [
+            "cluster",
+            "cluster_label",
+            "n_jagt",
+            "kb_wins_vs_cp_best",
+            "ties_vs_cp_best",
+            "cp_best_wins_vs_kb",
+        ]
+    ].copy()
+    figure_data.to_csv(outdir / "fig09_cluster_specialization.csv", index=False)
+
+    x = np.arange(len(df))
+
+    total = df["n_jagt"].astype(float).values
     kb = df["kb_wins_vs_cp_best"].astype(float).values
+    ties = df["ties_vs_cp_best"].astype(float).values
+    cp = df["cp_best_wins_vs_kb"].astype(float).values
 
-    fig, ax = plt.subplots(figsize=(8.8, 6.2))
-    ax.barh(y, kb, label="KB-KSSD wins")
-    ax.barh(y, cp, left=kb, label="CP-SSD wins")
-    ax.set_yticks(y)
-    ax.set_yticklabels(df["cluster_label"])
-    ax.set_xlabel("Number of labelled JAGT series")
-    ax.set_title("SSD preference by cluster")
-    ax.legend(frameon=False)
+    fig, ax = plt.subplots(figsize=(8.8, 5.2))
+
+    # Background total bar.
+    ax.bar(
+        x,
+        total,
+        width=0.86,
+        facecolor="white",
+        edgecolor="0.55",
+        linewidth=1.5,
+        hatch="///",
+        label="Total labelled JAGT series",
+        zorder=1,
+    )
+
+    # Three side-by-side bars: KB / ties / CP.
+    bar_w = 0.18
+    kb_pos = x - 0.22
+    tie_pos = x
+    cp_pos = x + 0.22
+
+    kb_bars = ax.bar(
+        kb_pos,
+        kb,
+        width=bar_w,
+        label="KB-KSSD wins",
+        zorder=3,
+    )
+
+    tie_bars = ax.bar(
+        tie_pos,
+        ties,
+        width=bar_w,
+        label="Ties",
+        color="0.72",
+        edgecolor="0.45",
+        linewidth=0.8,
+        zorder=3,
+    )
+
+    cp_bars = ax.bar(
+        cp_pos,
+        cp,
+        width=bar_w,
+        label="CP-SSD wins",
+        zorder=3,
+    )
+
+    ymax = float(max(total.max(), kb.max(), ties.max(), cp.max()))
+    total_pad = max(1.2, 0.03 * ymax)
+    outside_pad = max(0.6, 0.015 * ymax)
+
+    # Total labels above the background bar.
+    for xi, t in zip(x, total):
+        ax.text(
+            xi,
+            t + total_pad,
+            f"{int(t)}",
+            ha="center",
+            va="bottom",
+            fontsize=8,
+        )
+
+    def add_bar_labels(bars, values):
+        for rect, val in zip(bars, values):
+            x_text = rect.get_x() + rect.get_width() / 2
+            h = rect.get_height()
+
+            # Put label inside if the bar is tall enough, otherwise above.
+            if h >= 8:
+                ax.text(
+                    x_text,
+                    h - 0.8,
+                    f"{int(val)}",
+                    ha="center",
+                    va="top",
+                    fontsize=8.5,
+                    color="black",
+                    fontweight="bold",
+                    bbox=dict(
+                        boxstyle="round,pad=0.16",
+                        facecolor="white",
+                        edgecolor="0.75",
+                        linewidth=0.7,
+                    ),
+                    zorder=5,
+                )
+            else:
+                ax.text(
+                    x_text,
+                    h + outside_pad,
+                    f"{int(val)}",
+                    ha="center",
+                    va="bottom",
+                    fontsize=8.5,
+                    color="black",
+                    fontweight="bold",
+                    bbox=dict(
+                        boxstyle="round,pad=0.16",
+                        facecolor="white",
+                        edgecolor="0.75",
+                        linewidth=0.7,
+                    ),
+                    zorder=5,
+                )
+
+    add_bar_labels(kb_bars, kb)
+    add_bar_labels(tie_bars, ties)
+    add_bar_labels(cp_bars, cp)
+
+    ax.set_xticks(x)
+    ax.set_xticklabels(df["cluster_label"])
+
+    ax.set_ylabel("Number of labelled JAGT series")
+
+    # No main title: caption in manuscript is enough.
+    ax.legend(
+        frameon=False,
+        ncol=2,
+        loc="upper right",
+    )
+
     prettify_axes(ax)
+    fig.tight_layout()
     savefig(fig, outdir / "fig09_cluster_specialization")
 
 
@@ -1494,7 +1911,7 @@ def main():
     fig_metrics_summary(unique, summary, outdir)
     fig_feature_importance(data["importance"], outdir, top_n=20)
     fig_signature_importance_share(data["importance"], outdir)
-    fig_cluster_specialization(data["cluster_eval"], outdir, top_n=16)
+    fig_cluster_specialization(data["cluster_eval"], outdir, top_n=None)
     fig_signature_model_ranking(summary, outdir, top_n=12)
     fig_roc_pr_curves(unique, outdir)
     fig_umap_clusters(prefix, outdir, unique=unique)
@@ -1516,8 +1933,6 @@ def main():
     print("  fig_umap_clusters")
     print("  TIKZ_fig_tsfresh_extraction.tex")
     print("  TIKZ_fig_hybrid_recommender_workflow.tex")
-    print("\nFor the main paper story, I recommend using fig05 WITHOUT raw RF ablation.")
-    print("Also generated EPS files and manuscript mapping files:")
     print("  MANUSCRIPT_FIGURE_MAPPING.csv")
     print("  MANUSCRIPT_FIGURE_REPLACEMENTS.tex")
 
